@@ -36,6 +36,11 @@ extern k_mv_q4kg, k_mv_q5kg, k_swiglu_q8_1_vec, k_quant_q8_xs_batch, k_swiglu_qu
 extern gpu_sm_count                   ; enabled SMs (0: unknown -> 80)
 %endif
 %endif
+%ifdef SASS_SM120
+%ifndef GPU_SM_COUNT_LOCAL
+extern gpu_sm_count                   ; enabled SMs (0: unknown -> 170)
+%endif
+%endif
 %define DWY_REC_BYTES 34832           ; kernels_sm120.asm DWY_REC
 %ifdef SASS_SM120
 ; D3: the D2 fused router (k_router_(norm_)gemv2048_rank, 257 CTAs + one-CTA rank) ran
@@ -1421,7 +1426,7 @@ p22_bk_fused_ok:
 ; EAX = 1 when tensor RBX's Q8_0 IMMA GEMM at [batch] tokens may split K in two on
 ; k_gemm_imma_64x128_sk_q8_0: M % 64 == 0, M <= 2048 (P = 2 x 512 x M f32 fills
 ; the 8 MiB sk_part at most), K % 256 == 0 and the doubled 64x128 grid fits one
-; wave (two 256-thread CTAs per SM on 170 SMs). Every other register is kept.
+; wave (two 256-thread CTAs per SM). Every other register is kept.
 imma_sk_ok:
     push rcx
     push rdx
@@ -1440,7 +1445,12 @@ imma_sk_ok:
     add edx,127
     shr edx,7
     imul ecx,edx
-    cmp ecx,170
+    mov edx,[gpu_sm_count]
+    test edx,edx
+    jnz .sk_sms
+    mov edx,170
+.sk_sms:
+    cmp ecx,edx
     ja .no
     mov eax,1
 .no:
@@ -5848,8 +5858,16 @@ emit_one_layer:
 %ifdef SASS_SM120
 %ifndef NO_MOE_Q4K_128
     ; Q4_K: 32-token passes, 32 rows of Gate and Up per CTA, 5 CTAs/SM.
+    ; Those tiles were tuned on a 170-SM RTX 5090. At 64 SMs or fewer the
+    ; 64-token 256-thread kernel is faster, so keep the setup above.
     cmp dword [rbx+tensor.type],12
     jne .moe_gu_hmma_go
+    mov eax,[gpu_sm_count]
+    test eax,eax
+    jz .moe_q4k_128
+    cmp eax,64
+    jbe .moe_gu_hmma_go
+.moe_q4k_128:
     mov dword [k_block_x],128
     mov dword [k_regs],92
     mov dword [k_shmem],0x3000
@@ -5922,7 +5940,13 @@ emit_one_layer:
     mov eax,k_moe_grouped_q4k_down_hmma_sm120
 %ifndef NO_P21_MOE_FP16X
     ; P21: the Gate/Up kernel above wrote sup in FP16 when it ran on sx_norm_f16
-    ; (Q4_K Gate/Up only).
+    ; (Q4_K Gate/Up only). The low-SM 256-thread Gate/Up writes FP32 sup.
+    mov eax,[gpu_sm_count]
+    test eax,eax
+    jz .moe_dn_f16
+    cmp eax,64
+    jbe .moe_dn_f32
+.moe_dn_f16:
     cmp byte [x_f16_ok],0
     je .moe_dn_f32
     mov rdx,[r13+EG]
@@ -6612,12 +6636,34 @@ emit_head_argmax:
     add rax,0x3fc8
     mov [args+0x40],rax             ; self-resetting CTA counter
 %ifndef NO_D5_LMHEAD_46R
-    ; D5 Cut 5: 46 registers, G = 10 CTAs per SM x 170 SMs.
-    mov dword [args+0x48],1700
-    OP_EX k_matvec_q6_k_q8_1_argmax46,1700,128,46,1024
+    ; D5 Cut 5: 46 registers, G = 10 CTAs per reported SM. 170 if GR_GET_INFO failed.
+    ; Kernel cap is 1792.
+    mov eax,[gpu_sm_count]
+    test eax,eax
+    jnz .lm_sms
+    mov eax,170
+.lm_sms:
+    imul eax,eax,10
+    cmp eax,1792
+    jbe .lm_g
+    mov eax,1792
+.lm_g:
+    mov [args+0x48],eax
+    OP_EX k_matvec_q6_k_q8_1_argmax46,rax,128,46,1024
 %else
-    mov dword [args+0x48],1360      ; G: 8 CTAs per SM x 170 SMs (56 registers)
-    OP_EX k_matvec_q6_k_q8_1_argmax,1360,128,56,1024
+    ; 8 CTAs per reported SM at 56 registers. Kernel cap is 1408.
+    mov eax,[gpu_sm_count]
+    test eax,eax
+    jnz .lm_sms56
+    mov eax,170
+.lm_sms56:
+    imul eax,eax,8
+    cmp eax,1408
+    jbe .lm_g56
+    mov eax,1408
+.lm_g56:
+    mov [args+0x48],eax
+    OP_EX k_matvec_q6_k_q8_1_argmax,rax,128,56,1024
 %endif
     ret
 .plain:

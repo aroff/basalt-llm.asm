@@ -86,11 +86,35 @@ device_init:
     mov esi,2|16                     ; 16 MiB BAR window, then VRAM-to-VRAM DMA
     call alloc_checked
     mov [stage],rax
-    mov rdi,[data_bytes]
+    ; GB10 huge maps fail above about 1 GiB. Bind a large weight image as
+    ; contiguous 512 MiB pieces so each piece can keep 2 MiB pages.
+    mov r12,[data_bytes]
+    xor r15,r15
+    cmp r12,1<<30
+    jbe .wone
+.walloc:
+    mov edi,512<<20
+    cmp r12,rdi
+    cmovb rdi,r12
+    push rdi
     xor esi,esi
     call alloc_checked
-    mov [weights],rax
-    mov r12,rax
+    pop rdi
+    test r15,r15
+    jnz .wallocated
+    mov r15,rax
+.wallocated:
+    sub r12,rdi
+    jnz .walloc
+    jmp .wdone
+.wone:
+    mov rdi,r12
+    xor esi,esi
+    call alloc_checked
+    mov r15,rax
+.wdone:
+    mov [weights],r15
+    mov r12,r15
     mov r13,[data_base]
     mov r14,[data_bytes]
 .upload:

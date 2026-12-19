@@ -510,11 +510,28 @@ gpu_alloc:
 .setup_sysmem:
     mov     dword [rsp + NVMEMALLOC_TYPE], NVOS32_TYPE_NOTIFIER
     mov     dword [rsp + NVMEMALLOC_FLAGS], NVOS32_FL_SYSMEM
+    ; CPU-mapped sysmem stays uncached 4K so the host view is coherent.
+    ; GPU-only buffers are the GB10 working set: L2-cacheable, and 2 MiB
+    ; pages when the allocation is already 2 MiB aligned.
+    test    r13d, GPU_ALLOC_CPU
+    jnz     .sysmem_4k
+    cmp     r14, (2 << 20)
+    jne     .sysmem_4k_gpu
+    mov     dword [rsp + NVMEMALLOC_ATTR], NVOS32_ATTR_SYSMEM_2M
+    mov     dword [rsp + NVMEMALLOC_ATTR2], NVOS32_ATTR2_SYSMEM_2M_C
+    jmp     .sysmem_attr_ready
+.sysmem_4k_gpu:
     mov     dword [rsp + NVMEMALLOC_ATTR], NVOS32_ATTR_SYSMEM_4K
-    test    r13d, GPU_ALLOC_CACHED
-    jz      .sysmem_attr_ready
-    or      dword [rsp + NVMEMALLOC_ATTR], 1 << 29 ; NVOS32_ATTR_COHERENCY_CACHED
+    mov     dword [rsp + NVMEMALLOC_ATTR2], NVOS32_ATTR2_SYSMEM_4K_C
+    jmp     .sysmem_attr_ready
+.sysmem_4k:
+    mov     dword [rsp + NVMEMALLOC_ATTR], NVOS32_ATTR_SYSMEM_4K
+    mov     dword [rsp + NVMEMALLOC_ATTR2], NVOS32_ATTR2_SYSMEM_4K
 .sysmem_attr_ready:
+    test    r13d, GPU_ALLOC_CACHED
+    jz      .sysmem_cached_ready
+    or      dword [rsp + NVMEMALLOC_ATTR], 1 << 29 ; NVOS32_ATTR_COHERENCY_CACHED
+.sysmem_cached_ready:
 %ifdef SASS_SM120
     ; The CPU view of sysmem follows NVOS32_ATTR_COHERENCY. NVOS33_FLAGS_WC on the
     ; map call leaves a sysmem buffer uncached (measured on the v05 shadows).
@@ -523,7 +540,6 @@ gpu_alloc:
     or      dword [rsp + NVMEMALLOC_ATTR], 2 << 29 ; NVOS32_ATTR_COHERENCY_WRITE_COMBINE
 .sysmem_wc_ready:
 %endif
-    mov     dword [rsp + NVMEMALLOC_ATTR2], NVOS32_ATTR2_SYSMEM_4K
     mov     edi, [rbx + GPU_HDEVICE]
     mov     esi, NV01_MEMORY_SYSTEM
 
@@ -537,10 +553,19 @@ gpu_alloc:
     ; GB10 (DGX Spark) has no discrete framebuffer. RM rejects NV01_MEMORY_LOCAL_USER
     ; with NV_ERR_NOT_SUPPORTED. The same object in sysmem is the unified-memory path.
     test    r13d, GPU_ALLOC_SYSMEM
-    jnz     .fail
+    jnz     .sysmem_retry
     cmp     dword [rbx + GPU_LAST_ERR], NV_ERR_NOT_SUPPORTED
     jne     .fail
     or      r13d, GPU_ALLOC_SYSMEM
+    jmp     .setup_sysmem
+.sysmem_retry:
+    ; 2 MiB sysmem is optional. Fall back to cacheable 4 KiB pages.
+    test    r13d, GPU_ALLOC_CPU
+    jnz     .fail
+    cmp     r14, (2 << 20)
+    jne     .fail
+    mov     r14, 0x1000
+    mov     qword [rsp + NVMEMALLOC_ALIGN], 0x1000
     jmp     .setup_sysmem
 .have_hmem:
     mov     ebp, eax                    ; ebp = hMemory
@@ -566,7 +591,7 @@ gpu_alloc:
 %ifdef PAGED_KV
 %define MAP_FAILED .release_unmapped
 %else
-%define MAP_FAILED .fail
+%define MAP_FAILED .map_failed
 %endif
     ; 1. UVM_CREATE_EXTERNAL_RANGE
     lea     rdi, [rsp + 128]
@@ -598,13 +623,22 @@ gpu_alloc:
     mov     [rsp + 128 + NVOS46_HMEMORY], ebp
     mov     [rsp + 128 + NVOS46_LENGTH], r12
     mov     dword [rsp + 128 + NVOS46_FLAGS], NVOS46_FLAGS_MAP
+    cmp     r14, (2 << 20)
+    jne     .map_flags_ready
+    test    r13d, GPU_ALLOC_SYSMEM
+    jz      .map_flags_ready
+    mov     dword [rsp + 128 + NVOS46_FLAGS], NVOS46_FLAGS_MAP_HUGE
+.map_flags_ready:
     mov     [rsp + 128 + NVOS46_DMAOFFSET], r15
     mov     edi, [rbx + GPU_FD_CTL]
     mov     rsi, IOCTL_NV_RM_MAP_MEMORY_DMA
     lea     rdx, [rsp + 128]
     call    do_ioctl
     test    rax, rax
-    js      MAP_FAILED
+    jns     .map_dma_status
+    mov     [rbx + GPU_LAST_ERR], eax
+    jmp     MAP_FAILED
+.map_dma_status:
     mov     eax, [rsp + 128 + NVOS46_STATUS]
     mov     [rbx + GPU_LAST_ERR], eax
     test    eax, eax
@@ -646,6 +680,30 @@ gpu_alloc:
     mov     edx, ebp                    ; return hMemory in rdx
     jmp     .ret
 
+%ifndef PAGED_KV
+.map_failed:
+    ; Huge sysmem maps can fail on a large GB10 weight buffer. Drop that
+    ; mapping and retry the same VA with cacheable 4 KiB pages.
+    test    r13d, GPU_ALLOC_SYSMEM
+    jz      .fail
+    test    r13d, GPU_ALLOC_CPU
+    jnz     .fail
+    cmp     r14, (2 << 20)
+    jne     .fail
+    lea     rdi, [rsp + 128]
+    mov     rcx, UVM_EXTRANGE_SIZE
+    call    zero_mem
+    mov     [rsp + 128 + UVM_EXTRANGE_BASE], r15
+    mov     [rsp + 128 + UVM_EXTRANGE_LENGTH], r12
+    mov     edi, [rbx + GPU_FD_UVM]
+    mov     rsi, IOCTL_UVM_FREE
+    lea     rdx, [rsp + 128]
+    call    do_ioctl
+    FREE_RM_MEMORY ebp
+    mov     r14, 0x1000
+    mov     qword [rsp + NVMEMALLOC_ALIGN], 0x1000
+    jmp     .setup_sysmem
+%endif
 %undef MAP_FAILED
 .release_unmapped:
     ; A failed BAR mapping still owns its RM allocation. Return it before

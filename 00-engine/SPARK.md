@@ -92,15 +92,21 @@ Override with env vars. Do not stop unrelated GPU services (e.g. Ollama) from au
 
 `Qwen3.5-0.8B-Q4_K_M` is not a default path. On this GX10 it was an unsloth GGUF, checked separately from the pinned Q8_0 parity IDs.
 
-## Measured on one GX10 (2026-12-17)
+## Measured on one GX10 (2026-12-19)
 
-Host: aarch64, `nvidia-smi` reports NVIDIA GB10, compute capability 12.1. `rm_alloc(0xCDC0)` failed and the engine ran on `0xCEC0`. GPU exclusive. One `--bench` sample per model, `--kv-fp16`. The 5090 column is the published median in [PORTING_SM120.md](PORTING_SM120.md), not a run on this machine.
+Host: aarch64, `nvidia-smi` reports NVIDIA GB10, compute capability 12.1. `rm_alloc(0xCDC0)` failed and the engine ran on `0xCEC0`. GPU exclusive. One `--bench` sample per model, `--kv-fp16`. llama.cpp is `b1-e1c548b` with `CMAKE_CUDA_ARCHITECTURES=121`, `llama-bench -ngl 99 -fa 1 -p 128,512 -n 64,128`.
 
-| Model | GX10 pp512 | 5090 pp512 | GX10 tg128 | 5090 tg128 |
-|---|---:|---:|---:|---:|
-| `Qwen3.5-0.8B-Q8_0` | 6,057 | 107,869 | 119.7 | 1,294.7 |
-| `Qwen3.5-0.8B-Q4_K_M` | 2,956 | 76,744 | 133.7 | 1,193.8 |
-| `Qwen3.5-35B-A3B-Q4_K_M` | 1,064 | 20,357 | 31.7 | 488.4 |
+GB10 has no discrete framebuffer, so the engine allocates sysmem. GPU-only buffers are L2-cacheable. Buffers of at least 8 MiB try 2 MiB pages; a weight image above 1 GiB is bound as contiguous 512 MiB pieces because one huge map of the 35B image fails. Split-K, the LM head grid, and the 35B Q4_K Gate/Up kernel follow the SM count from RM. At 64 SMs or fewer the 35B prefill uses the 64-token 256-thread Gate/Up kernel and FP32 `sup`.
+
+| Model | Engine pp128 | llama pp128 | Engine pp512 | llama pp512 | Engine tg128 | llama tg128 |
+|---|---:|---:|---:|---:|---:|---:|
+| `Qwen3.5-0.8B-Q8_0` | 13,999 | 9,298 | 28,845 | 18,202 | 262.3 | 235.5 |
+| `Qwen3.5-0.8B-Q4_K_M` | 16,169 | 10,424 | 20,936 | 18,177 | 309.1 | 287.6 |
+| `Qwen3.5-35B-A3B-Q4_K_M` | 1,490 | 1,545 | 3,206 | 2,941 | 81.0 | 72.0 |
+
+A second exclusive engine sample was 0.8B Q8_0 12,766 / 27,171 / 263.7, 0.8B Q4_K_M 16,161 / 20,982 / 306.5, and 35B 1,480 / 3,177 / 80.8. A second llama.cpp 35B sample was pp128 1,439. 35B pp128 sits next to llama.cpp and moves from sample to sample. The 2026-12-17 bring-up sample, before cacheable sysmem, was 0.8B Q8_0 pp512 6,057 / tg128 119.7.
+
+The 5090 column in [PORTING_SM120.md](PORTING_SM120.md) is a different board: 0.8B Q8_0 pp512 107,869 / tg128 1,294.7.
 
 Also on that Q4_K_M file: greedy stability 0/60, long-prefill cosine 0.99999 with the same top-5, chat including the 8192-token needle passed. `test_sampling.py` stopped because seeds 42 and 43 at temp 0.7 both matched greedy for 20 tokens. At the step where Q8_0's seeds split, the Q4_K gap between token 4874 and 803 is 1.86 logits (p(best) about 0.93 at temp 0.7) against 0.98 on Q8_0 (p(best) about 0.80). Temp 1.5 does move the Q4_K sample.
 

@@ -65,10 +65,12 @@ extern k_mv_q4k_v4, k_mv_q4k_c4, k_mv_q6k_w4
 %define ATT_QMD5_GRID_OFF   156     ; v05 GRID_WIDTH, bit 1248 (qmd_v5_table.inc)
 ; Split-K prefill GEMMs: a GEMM whose tiles at a full MAX_PREFILL_CHUNK batch
 ; leave SMs idle splits K, as long as tiles * splits still run in one wave on
-; the RTX 5090's SPLITK_SMS SMs. Partials go to sk_part_va (SPLITK_MAX x
-; MAX_PREFILL_CHUNK x SK_MAX_COLS floats at most), the per-tile arrival
-; counters (tile = bm * 8 + bn) to sk_ctr_va. splitk_scratch allocates both
-; when bake_bp_gemm first splits a GEMM; without them every GEMM runs unsplit.
+; the GPU's SMs (gpu_sm_count; SPLITK_SMS if GR_GET_INFO failed). Partials go
+; to sk_part_va (SPLITK_MAX x MAX_PREFILL_CHUNK x SK_MAX_COLS floats at most),
+; the per-tile arrival counters (tile = bm * 8 + bn) to sk_ctr_va.
+; splitk_scratch allocates both when bake_bp_gemm first splits a GEMM; without
+; them every GEMM runs unsplit. SK_MAX_COLS stays sized for SPLITK_SMS so a
+; 170-SM GPU still has room.
 %define SPLITK_SMS          170
 %define SPLITK_MAX          2
 %define SPLITK_MIN_ITERS    4       ; Q8_0: BK=64 steps per split at least
@@ -1333,7 +1335,12 @@ bake_bp_gemm:
     mov     eax, r15d
     shr     eax, 6
     imul    eax, 2 * MAX_PREFILL_CHUNK / 128    ; 64x128 tiles at a full chunk, x 2
-    cmp     eax, SPLITK_SMS
+    mov     ecx, [rel gpu_sm_count]             ; one 64x128 CTA per SM
+    test    ecx, ecx
+    jnz     .q8_sms
+    mov     ecx, SPLITK_SMS
+.q8_sms:
+    cmp     eax, ecx
     ja      .q8_sk_done
     mov     r9d, [rsp]
     shr     r9d, 6                      ; BK=64 steps
@@ -1415,7 +1422,13 @@ bake_bp_gemm:
     mov     eax, r15d
     shr     eax, 6
     imul    eax, 2 * MAX_PREFILL_CHUNK / 64     ; 64x64 tiles at a full chunk, x 2
-    cmp     eax, SPLITK_SMS * 3
+    mov     ecx, [rel gpu_sm_count]             ; three 64x64 CTAs per SM
+    test    ecx, ecx
+    jnz     .kq_sms
+    mov     ecx, SPLITK_SMS
+.kq_sms:
+    lea     ecx, [rcx+rcx*2]
+    cmp     eax, ecx
     ja      .kq_sk_done
     mov     eax, [rsp]
     shr     eax, 8                      ; super-blocks
